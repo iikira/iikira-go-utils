@@ -2,18 +2,20 @@ package downloader
 
 import (
 	"errors"
+	"os"
+	"sync"
+
 	"github.com/golang/protobuf/proto"
 	"github.com/iikira/iikira-go-utils/pcsverbose"
 	"github.com/iikira/iikira-go-utils/requester/transfer"
 	"github.com/iikira/iikira-go-utils/utils/cachepool"
-	"github.com/json-iterator/go"
-	"os"
-	"sync"
+	jsoniter "github.com/json-iterator/go"
 )
 
 type (
 	//InstanceState 状态, 断点续传信息
 	InstanceState struct {
+		savePath string
 		saveFile *os.File
 		format   InstanceStateStorageFormat
 		ii       transfer.DownloadInstanceInfoExporter
@@ -31,9 +33,14 @@ const (
 	InstanceStateStorageFormatProto3
 )
 
-//NewInstanceState 初始化InstanceState
+// NewInstanceState 初始化InstanceState
 func NewInstanceState(saveFile *os.File, format InstanceStateStorageFormat) *InstanceState {
+	var savePath string
+	if saveFile != nil {
+		savePath = saveFile.Name()
+	}
 	return &InstanceState{
+		savePath: savePath,
 		saveFile: saveFile,
 		format:   format,
 	}
@@ -65,7 +72,7 @@ func (is *InstanceState) getSaveFileContents() []byte {
 	return buf[:n]
 }
 
-//Get 获取断点续传信息
+// Get 获取断点续传信息
 func (is *InstanceState) Get() (eii *transfer.DownloadInstanceInfo) {
 	if !is.checkSaveFile() {
 		return nil
@@ -97,7 +104,7 @@ func (is *InstanceState) Get() (eii *transfer.DownloadInstanceInfo) {
 	return
 }
 
-//Put 提交断点续传信息
+// Put 提交断点续传信息
 func (is *InstanceState) Put(eii *transfer.DownloadInstanceInfo) {
 	if !is.checkSaveFile() {
 		return
@@ -124,18 +131,35 @@ func (is *InstanceState) Put(eii *transfer.DownloadInstanceInfo) {
 		panic(err)
 	}
 
-	err = is.saveFile.Truncate(int64(len(data)))
+	// 原子写入: 写临时文件 → rename → 重新打开文件
+	tmpPath := is.savePath + ".tmp"
+	tmpFile, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
-		pcsverbose.Verbosef("DEBUG: truncate file error: %s\n", err)
+		pcsverbose.Verbosef("DEBUG: create temp file error: %s\n", err)
+		return
 	}
-
-	_, err = is.saveFile.WriteAt(data, 0)
+	_, err = tmpFile.Write(data)
+	tmpFile.Close()
 	if err != nil {
-		pcsverbose.Verbosef("DEBUG: write instance state error: %s\n", err)
+		os.Remove(tmpPath)
+		pcsverbose.Verbosef("DEBUG: write temp file error: %s\n", err)
+		return
+	}
+	err = os.Rename(tmpPath, is.savePath)
+	if err != nil {
+		os.Remove(tmpPath)
+		pcsverbose.Verbosef("DEBUG: rename temp file error: %s\n", err)
+		return
+	}
+	// 重新打开文件
+	is.saveFile.Close()
+	is.saveFile, err = os.OpenFile(is.savePath, os.O_RDWR, 0644)
+	if err != nil {
+		pcsverbose.Verbosef("DEBUG: reopen save file error: %s\n", err)
 	}
 }
 
-//Close 关闭
+// Close 关闭
 func (is *InstanceState) Close() error {
 	if !is.checkSaveFile() {
 		return nil
@@ -151,7 +175,7 @@ func (der *Downloader) initInstanceState(format InstanceStateStorageFormat) (err
 
 	var saveFile *os.File
 	if !der.config.IsTest && der.config.InstanceStatePath != "" {
-		saveFile, err = os.OpenFile(der.config.InstanceStatePath, os.O_RDWR|os.O_CREATE, 0777)
+		saveFile, err = os.OpenFile(der.config.InstanceStatePath, os.O_RDWR|os.O_CREATE, 0644)
 		if err != nil {
 			return err
 		}
