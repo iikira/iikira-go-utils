@@ -145,17 +145,22 @@ func (is *InstanceState) Put(eii *transfer.DownloadInstanceInfo) {
 		pcsverbose.Verbosef("DEBUG: write temp file error: %s\n", err)
 		return
 	}
-	err = os.Rename(tmpPath, is.savePath)
-	if err != nil {
+	// Windows 不允许替换仍被打开的目标文件。
+	if err = is.saveFile.Close(); err != nil {
 		os.Remove(tmpPath)
-		pcsverbose.Verbosef("DEBUG: rename temp file error: %s\n", err)
+		pcsverbose.Verbosef("DEBUG: close save file error: %s\n", err)
 		return
 	}
-	// 重新打开文件
-	is.saveFile.Close()
+	renameErr := replaceFile(tmpPath, is.savePath)
+
+	// 无论替换是否成功，都重新打开保留下来的状态文件。
 	is.saveFile, err = os.OpenFile(is.savePath, os.O_RDWR, 0644)
 	if err != nil {
 		pcsverbose.Verbosef("DEBUG: reopen save file error: %s\n", err)
+	}
+	if renameErr != nil {
+		os.Remove(tmpPath)
+		pcsverbose.Verbosef("DEBUG: rename temp file error: %s\n", renameErr)
 	}
 }
 
